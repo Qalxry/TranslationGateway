@@ -193,6 +193,23 @@
 
     const memCache = new Map();
     const memSiteIndex = new Map(); // hostname → Set<raw_key>
+
+    // Session-level tracking: records every cache hit/put during this page session
+    let _sessionId = 0;
+    const sessionCache = new Map();       // id → { raw, textPreview, sl, tl, engine }
+    const _sessionRawIndex = new Map();   // raw → id (dedup)
+
+    function sessionCacheAdd(raw, text, sl, tl, engine) {
+        if (_sessionRawIndex.has(raw)) return;
+        const id = _sessionId++;
+        _sessionRawIndex.set(raw, id);
+        sessionCache.set(id, {
+            raw,
+            textPreview: text.slice(0, 120).replace(/\n/g, " "),
+            sl, tl, engine,
+        });
+    }
+
     const DB_NAME = "TG_Cache";
     const DB_VERSION = 2;
     const STORE_NAME = "translations";
@@ -239,7 +256,10 @@
 
     async function cacheGet(sl, tl, engine, text) {
         const raw = `${sl}|${tl}|${engine}|${text}`;
-        if (memCache.has(raw)) return memCache.get(raw);
+        if (memCache.has(raw)) {
+            sessionCacheAdd(raw, text, sl, tl, engine);
+            return memCache.get(raw);
+        }
         if (!config.cache.enabled) return undefined;
         try {
             const db = await openCacheDB();
@@ -252,6 +272,7 @@
                     if (req.result) {
                         memCache.set(raw, req.result.translated);
                         if (req.result.site) memSiteAdd(req.result.site, raw);
+                        sessionCacheAdd(raw, text, sl, tl, engine);
                         resolve(req.result.translated);
                     } else {
                         resolve(undefined);
@@ -269,6 +290,7 @@
         const site = location.hostname;
         memCache.set(raw, translated);
         memSiteAdd(site, raw);
+        sessionCacheAdd(raw, text, sl, tl, engine);
         if (!config.cache.enabled) return;
         try {
             const db = await openCacheDB();
@@ -292,6 +314,8 @@
     async function cacheClear() {
         memCache.clear();
         memSiteIndex.clear();
+        sessionCache.clear();
+        _sessionRawIndex.clear();
         try {
             const db = await openCacheDB();
             if (!db) return false;
@@ -313,6 +337,8 @@
         if (siteKeys) {
             for (const raw of siteKeys) {
                 memCache.delete(raw);
+                const sid = _sessionRawIndex.get(raw);
+                if (sid !== undefined) { sessionCache.delete(sid); _sessionRawIndex.delete(raw); }
                 cleared++;
             }
             memSiteIndex.delete(site);
@@ -366,6 +392,22 @@
             });
         } catch {
             return { count: 0 };
+        }
+    }
+
+    async function cacheDeleteEntry(raw) {
+        memCache.delete(raw);
+        for (const [, keys] of memSiteIndex) keys.delete(raw);
+        const sid = _sessionRawIndex.get(raw);
+        if (sid !== undefined) { sessionCache.delete(sid); _sessionRawIndex.delete(raw); }
+        try {
+            const db = await openCacheDB();
+            if (!db) return;
+            const hash = await hashKey(raw);
+            const tx = db.transaction(STORE_NAME, "readwrite");
+            tx.objectStore(STORE_NAME).delete(hash);
+        } catch (e) {
+            console.error(LOG, "Cache delete error:", e);
         }
     }
 
@@ -946,6 +988,19 @@
                       )
                       .join("");
 
+        const sessionEntriesArr = [...sessionCache.entries()].sort((a, b) => b[0] - a[0]);
+        const sessionHtml = sessionEntriesArr.length === 0
+            ? '<div style="color:#aaa;text-align:center;padding:10px 0;font-size:12px">本次会话暂无翻译记录</div>'
+            : sessionEntriesArr.map(([id, info]) => `
+                <div class="tg-rule" style="padding:6px 10px;margin-bottom:4px">
+                    <div style="display:flex;align-items:center;gap:8px">
+                        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#444" title="${esc(info.textPreview)}">${esc(info.textPreview.length > 60 ? info.textPreview.slice(0, 60) + "\u2026" : info.textPreview)}</span>
+                        <span style="font-size:10px;color:#999;white-space:nowrap">${info.engine === "llm" ? "LLM" : "Google"} \xb7 ${esc(info.sl)}\u2192${esc(info.tl)}</span>
+                        <button class="tg-btn tg-btn-danger tg-session-del" data-sid="${id}" style="padding:2px 8px;font-size:11px;flex-shrink:0">\u2715</button>
+                    </div>
+                </div>
+            `).join("");
+
         panelEl.innerHTML = `<div id="tg-panel">
             <div class="tg-head"><span>⚙ TranslationGateway</span><button class="tg-close">×</button></div>
             <div class="tg-body">
@@ -1011,8 +1066,12 @@
                 <div class="tg-row" style="display:flex;align-items:center;gap:10px;font-size:12px;color:#999">
                     <span id="tg-cache-count">缓存条目: 加载中…</span>
                     <button class="tg-btn tg-btn-danger" id="tg-cache-clear" style="padding:3px 10px;font-size:11px">🗑 清除全部缓存</button>
-                    <button class="tg-btn tg-btn-danger" id="tg-cache-clear-page" style="padding:3px 10px;font-size:11px">🗑 清除当前页面缓存</button>
+                    <button class="tg-btn tg-btn-danger" id="tg-cache-clear-site" style="padding:3px 10px;font-size:11px">🗑 清除当前站点</button>
                 </div>
+                <hr class="tg-divider">
+                <div class="tg-row"><label>📝 本次会话翻译记录 (${sessionEntriesArr.length} 条)</label></div>
+                <div id="tg-session-list" style="max-height:200px;overflow-y:auto;margin-bottom:8px">${sessionHtml}</div>
+                ${sessionEntriesArr.length > 0 ? '<div class="tg-actions" style="margin-top:4px;margin-bottom:8px"><button class="tg-btn tg-btn-danger" id="tg-session-clear-all" style="font-size:11px;padding:4px 12px">🗑 清除以上所有</button></div>' : ''}
                 <hr class="tg-divider">
                 <div class="tg-row"><label>📋 翻译规则</label></div>
                 <div id="tg-rules">${rulesHtml}</div>
@@ -1193,20 +1252,46 @@
             if (!confirm("确定要清除所有翻译缓存？")) return;
             await cacheClear();
             toast("缓存已清除");
-            const countEl = panelEl.querySelector("#tg-cache-count");
-            if (countEl) countEl.textContent = "缓存条目: 0";
+            renderList();
         };
 
-        panelEl.querySelector("#tg-cache-clear-page").onclick = async () => {
-            const host = location.hostname;
-            if (!confirm(`确定要清除当前站点（${host}）的所有翻译缓存？`)) return;
-            const cleared = await cacheClearForSite(host);
-            toast(`已清除 ${cleared} 条站点缓存`);
-            cacheStats().then(({ count }) => {
-                const countEl = panelEl.querySelector("#tg-cache-count");
-                if (countEl) countEl.textContent = `缓存条目: ${count}`;
+        const cacheClearSiteBtn = panelEl.querySelector("#tg-cache-clear-site");
+        if (cacheClearSiteBtn) {
+            cacheClearSiteBtn.onclick = async () => {
+                const host = location.hostname;
+                if (!confirm(`确定要清除当前站点（${host}）的所有翻译缓存？`)) return;
+                const cleared = await cacheClearForSite(host);
+                toast(`已清除 ${cleared} 条站点缓存`);
+                renderList();
+            };
+        }
+
+        // Session entries list handlers
+        const sessionList = panelEl.querySelector("#tg-session-list");
+        if (sessionList) {
+            sessionList.addEventListener("click", async (e) => {
+                const btn = e.target.closest(".tg-session-del");
+                if (!btn) return;
+                const sid = parseInt(btn.dataset.sid, 10);
+                const entry = sessionCache.get(sid);
+                if (entry) {
+                    await cacheDeleteEntry(entry.raw);
+                    toast("已删除");
+                    renderList();
+                }
             });
-        };
+        }
+
+        const sessionClearAllBtn = panelEl.querySelector("#tg-session-clear-all");
+        if (sessionClearAllBtn) {
+            sessionClearAllBtn.onclick = async () => {
+                if (!confirm(`确定要清除本次会话的 ${sessionCache.size} 条翻译缓存？`)) return;
+                const raws = [...sessionCache.values()].map(e => e.raw);
+                for (const raw of raws) await cacheDeleteEntry(raw);
+                toast(`已清除 ${raws.length} 条缓存`);
+                renderList();
+            };
+        }
 
         // Load cache stats asynchronously
         cacheStats().then(({ count }) => {
